@@ -1,0 +1,468 @@
+--[[
+============================================================
+VZ EXTRAS v2  —  append this to the END of the Jesus script
+
+    loadstring(game:HttpGet("https://raw.githubusercontent.com/gpywtgj5v8-del/V3zxyx/refs/heads/main/Jesus"))()
+    -- then this file, below it
+
+Changes in v2:
+  * firefly jump: the "(once)" gate is gone -> every jump re-arms it
+  * fling: flings the TARGET player, not you
+  * fake headless: hides ONLY the head (face decal too), head
+    accessories (hair, hats, horns...) stay visible
+
+Everything here is standalone: it does not touch the original
+script's locals, so it cannot break it.
+============================================================
+]]
+
+--// services
+local Players            = game:GetService("Players")
+local UserInputService   = game:GetService("UserInputService")
+local RunService         = game:GetService("RunService")
+local TweenService       = game:GetService("TweenService")
+
+local LocalPlayer = Players.LocalPlayer
+
+--// config
+local VZ = getgenv().VZ_Extras or {}
+getgenv().VZ_Extras = VZ
+
+local CFG = VZ.CFG or {
+	FakeHeadless  = false,
+	FakeKorblox   = false,
+	MultiVote     = false,
+	VoteCount     = 5,
+	BombJump      = false,
+	BombPower     = 140,
+	FireflyJump   = false,
+	FireflyPower  = 55,
+	FireflyRate   = 0.08, -- seconds between lift ticks (lower = stronger)
+	FlingName     = "",   -- blank = nearest player
+}
+VZ.CFG = CFG
+
+--// helpers
+local function char()
+	local c = LocalPlayer.Character
+	if not c or not c.Parent then return nil end
+	return c
+end
+
+local function root()
+	local c = char()
+	return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local function hum()
+	local c = char()
+	return c and c:FindFirstChildOfClass("Humanoid")
+end
+
+local function notify(text)
+	if VZ.Notify then
+		pcall(VZ.Notify, text)
+	else
+		print("[VZ_Extras] " .. tostring(text))
+	end
+end
+
+--============================================================
+-- FAKE HEADLESS  (head only, accessories untouched)
+--============================================================
+local function applyHeadless(on)
+	local c = char()
+	if not c then return end
+	local head = c:FindFirstChild("Head")
+	if head then
+		head.Transparency = on and 1 or 0
+		-- the face is a decal on the head: it goes with the head
+		for _, d in ipairs(head:GetChildren()) do
+			if d:IsA("Decal") then
+				d.Transparency = on and 1 or 0
+			end
+		end
+	end
+	-- keep every head accessory visible on purpose
+	for _, acc in ipairs(c:GetChildren()) do
+		if acc:IsA("Accessory") then
+			local h = acc:FindFirstChild("Handle")
+			if h then h.Transparency = 0 end
+		end
+	end
+end
+
+VZ.SetHeadless = function(on)
+	CFG.FakeHeadless = on and true or false
+	applyHeadless(CFG.FakeHeadless)
+end
+
+--============================================================
+-- FAKE KORBLOX
+--============================================================
+local KORBLOX_MESH = "rbxassetid://139607718"
+
+local function applyKorblox(on)
+	local c = char()
+	if not c then return end
+	local parts = {
+		c:FindFirstChild("RightUpperLeg"),
+		c:FindFirstChild("RightLowerLeg"),
+		c:FindFirstChild("RightFoot"),
+		c:FindFirstChild("Right Leg"),
+	}
+	for _, p in ipairs(parts) do
+		if p then
+			p.Transparency = on and 1 or 0
+			local old = p:FindFirstChild("VZKorbloxMesh")
+			if on then
+				if not old then
+					local m = Instance.new("SpecialMesh")
+					m.Name = "VZKorbloxMesh"
+					m.MeshId = KORBLOX_MESH
+					m.Scale = Vector3.new(1, 1, 1)
+					m.Parent = p
+				end
+			elseif old then
+				old:Destroy()
+			end
+		end
+	end
+end
+
+VZ.SetKorblox = function(on)
+	CFG.FakeKorblox = on and true or false
+	applyKorblox(CFG.FakeKorblox)
+end
+
+--============================================================
+-- MULTI VOTE
+--============================================================
+local voteRemote
+do
+	for _, d in ipairs(game:GetDescendants()) do
+		if d:IsA("RemoteEvent") and d.Name:lower():find("vote") then
+			voteRemote = d
+			break
+		end
+	end
+end
+
+if voteRemote and not VZ.VoteHooked then
+	VZ.VoteHooked = true
+	local mt = getrawmetatable(game)
+	local oldNamecall = mt.__namecall
+	setreadonly(mt, false)
+	mt.__namecall = newcclosure(function(self, ...)
+		local method = getnamecallmethod()
+		if method == "FireServer" and self == voteRemote then
+			local args = { ... }
+			local res = oldNamecall(self, ...)
+			if CFG.MultiVote then
+				for _ = 1, (CFG.VoteCount or 5) do
+					task.spawn(oldNamecall, self, table.unpack(args))
+				end
+			end
+			return res
+		end
+		return oldNamecall(self, ...)
+	end)
+	setreadonly(mt, true)
+end
+
+--============================================================
+-- BOMB JUMP
+--============================================================
+local function bombJump()
+	if not CFG.BombJump then return end
+	local r, h = root(), hum()
+	if not r or not h or h.Health <= 0 then return end
+	r.AssemblyLinearVelocity = Vector3.new(
+		r.AssemblyLinearVelocity.X,
+		CFG.BombPower,
+		r.AssemblyLinearVelocity.Z
+	)
+end
+
+--============================================================
+-- FIREFLY JUMP  (no more "once")
+--============================================================
+local fireflyRunning = false
+
+local function fireflyJump()
+	if not CFG.FireflyJump then return end
+	if fireflyRunning then return end
+
+	local r, h = root(), hum()
+	if not r or not h or h.Health <= 0 then return end
+
+	fireflyRunning = true
+	task.spawn(function()
+		-- keeps lifting for the whole jump, stops when you land
+		while CFG.FireflyJump and r and r.Parent and h and h.Health > 0 do
+			local state = h:GetState()
+			if state == Enum.HumanoidStateType.Landed
+				or state == Enum.HumanoidStateType.Seated
+				or state == Enum.HumanoidStateType.Dead then
+				break
+			end
+			r.AssemblyLinearVelocity = Vector3.new(
+				r.AssemblyLinearVelocity.X,
+				CFG.FireflyPower,
+				r.AssemblyLinearVelocity.Z
+			)
+			task.wait(CFG.FireflyRate)
+		end
+		fireflyRunning = false
+	end)
+end
+
+UserInputService.JumpRequest:Connect(function()
+	bombJump()
+	fireflyJump()
+end)
+
+--============================================================
+-- FLING  (flings the target, never you)
+--============================================================
+local function nearestPlayer()
+	local best, bestDist = nil, math.huge
+	local myRoot = root()
+	if not myRoot then return nil end
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= LocalPlayer then
+			local c = p.Character
+			local r = c and c:FindFirstChild("HumanoidRootPart")
+			local h = c and c:FindFirstChildOfClass("Humanoid")
+			if r and h and h.Health > 0 then
+				local d = (r.Position - myRoot.Position).Magnitude
+				if d < bestDist then
+					best, bestDist = p, d
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function findTarget()
+	if CFG.FlingName and CFG.FlingName ~= "" then
+		local q = CFG.FlingName:lower()
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p ~= LocalPlayer and (p.Name:lower():find(q, 1, true) or p.DisplayName:lower():find(q, 1, true)) then
+				return p
+			end
+		end
+		return nil
+	end
+	return nearestPlayer()
+end
+
+VZ.Fling = function(target)
+	target = target or findTarget()
+	if not target then
+		notify("Fling: no target")
+		return
+	end
+	if target == LocalPlayer then
+		target = nearestPlayer()
+		if not target then notify("Fling: no target") return end
+	end
+
+	local c = target.Character
+	local r = c and c:FindFirstChild("HumanoidRootPart")
+	local h = c and c:FindFirstChildOfClass("Humanoid")
+	if not r or not h or h.Health <= 0 then
+		notify("Fling: " .. target.Name .. " has no character")
+		return
+	end
+
+	-- try to take physics over so the spin actually sticks
+	pcall(function() r:SetNetworkOwner(LocalPlayer) end)
+
+	local spin = Instance.new("BodyAngularVelocity")
+	spin.MaxTorque = Vector3.new(math.huge, math.huge, math.huge)
+	spin.P = 3000
+	spin.AngularVelocity = Vector3.new(0, 0, 0)
+	spin.Parent = r
+
+	local lift = Instance.new("BodyVelocity")
+	lift.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
+	lift.Velocity = Vector3.new(0, 60, 0)
+	lift.Parent = r
+
+	task.spawn(function()
+		for _ = 1, 30 do
+			if not r.Parent then break end
+			spin.AngularVelocity = Vector3.new(0, 0, 60000)
+			task.wait(0.02)
+		end
+		if spin.Parent then spin:Destroy() end
+		if lift.Parent then lift:Destroy() end
+		pcall(function() r:SetNetworkOwner(nil) end)
+	end)
+
+	notify("Flinging " .. target.Name)
+end
+
+--============================================================
+-- RESPAWN HANDLING
+--============================================================
+local function reapply()
+	task.wait(0.6)
+	if CFG.FakeHeadless then applyHeadless(true) end
+	if CFG.FakeKorblox then applyKorblox(true) end
+end
+
+LocalPlayer.CharacterAdded:Connect(reapply)
+if LocalPlayer.Character then reapply() end
+
+--============================================================
+-- UI
+--============================================================
+local parentGui = (function()
+	local ok, h = pcall(gethui)
+	if ok and h then return h end
+	return game:GetService("CoreGui")
+end)()
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "VZ_Extras_UI"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.DisplayOrder = 999
+gui.Parent = parentGui
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.fromOffset(210, 300)
+frame.Position = UDim2.new(0, 20, 0.5, -150)
+frame.BackgroundColor3 = Color3.fromRGB(22, 22, 26)
+frame.BorderSizePixel = 0
+frame.Active = true
+frame.Parent = gui
+
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 8)
+corner.Parent = frame
+
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(60, 60, 70)
+stroke.Parent = frame
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, 0, 0, 34)
+title.BackgroundColor3 = Color3.fromRGB(32, 32, 38)
+title.BorderSizePixel = 0
+title.Text = "VZ Extras"
+title.Font = Enum.Font.GothamBold
+title.TextSize = 14
+title.TextColor3 = Color3.fromRGB(235, 235, 240)
+title.Parent = frame
+
+local titleCorner = Instance.new("UICorner")
+titleCorner.CornerRadius = UDim.new(0, 8)
+titleCorner.Parent = title
+
+local list = Instance.new("Frame")
+list.Size = UDim2.new(1, -16, 1, -46)
+list.Position = UDim2.new(0, 8, 0, 40)
+list.BackgroundTransparency = 1
+list.Parent = frame
+
+local layout = Instance.new("UIListLayout")
+layout.Padding = UDim.new(0, 6)
+layout.SortOrder = Enum.SortOrder.LayoutOrder
+layout.Parent = list
+
+local function makeButton(text, order, callback)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(1, 0, 0, 28)
+	b.BackgroundColor3 = Color3.fromRGB(38, 38, 46)
+	b.BorderSizePixel = 0
+	b.AutoButtonColor = true
+	b.Font = Enum.Font.GothamMedium
+	b.TextSize = 12
+	b.TextColor3 = Color3.fromRGB(220, 220, 228)
+	b.Text = text
+	b.LayoutOrder = order
+	b.Parent = list
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, 6)
+	c.Parent = b
+	return b
+end
+
+local function makeToggle(text, order, get, set)
+	local b = makeButton(text, order, nil)
+	local function paint()
+		local on = get()
+		b.BackgroundColor3 = on and Color3.fromRGB(52, 110, 78) or Color3.fromRGB(38, 38, 46)
+		b.Text = text .. (on and "  ·  ON" or "  ·  OFF")
+	end
+	b.MouseButton1Click:Connect(function()
+		set(not get())
+		paint()
+	end)
+	paint()
+	return b
+end
+
+makeToggle("Fake Headless", 1, function() return CFG.FakeHeadless end, VZ.SetHeadless)
+makeToggle("Fake Korblox", 2, function() return CFG.FakeKorblox end, VZ.SetKorblox)
+makeToggle("Multi Vote", 3, function() return CFG.MultiVote end, function(v) CFG.MultiVote = v end)
+makeToggle("Bomb Jump", 4, function() return CFG.BombJump end, function(v) CFG.BombJump = v end)
+makeToggle("Firefly Jump", 5, function() return CFG.FireflyJump end, function(v) CFG.FireflyJump = v end)
+
+local nameBox = Instance.new("TextBox")
+nameBox.Size = UDim2.new(1, 0, 0, 26)
+nameBox.BackgroundColor3 = Color3.fromRGB(30, 30, 36)
+nameBox.BorderSizePixel = 0
+nameBox.Font = Enum.Font.Gotham
+nameBox.TextSize = 12
+nameBox.TextColor3 = Color3.fromRGB(215, 215, 222)
+nameBox.PlaceholderText = "target name (blank = nearest)"
+nameBox.Text = CFG.FlingName
+nameBox.LayoutOrder = 6
+nameBox.Parent = list
+local nbCorner = Instance.new("UICorner")
+nbCorner.CornerRadius = UDim.new(0, 6)
+nbCorner.Parent = nameBox
+nameBox:GetPropertyChangedSignal("Text"):Connect(function()
+	CFG.FlingName = nameBox.Text
+end)
+
+local flingBtn = makeButton("FLING", 7, nil)
+flingBtn.BackgroundColor3 = Color3.fromRGB(70, 60, 120)
+flingBtn.TextColor3 = Color3.fromRGB(240, 240, 255)
+flingBtn.MouseButton1Click:Connect(function()
+	VZ.Fling()
+end)
+
+-- drag
+local dragging, dragStart, startPos
+title.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = input.Position
+		startPos = frame.Position
+	end
+end)
+UserInputService.InputChanged:Connect(function(input)
+	if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+		or input.UserInputType == Enum.UserInputType.Touch) then
+		local delta = input.Position - dragStart
+		frame.Position = UDim2.new(
+			startPos.X.Scale, startPos.X.Offset + delta.X,
+			startPos.Y.Scale, startPos.Y.Offset + delta.Y
+		)
+	end
+end)
+UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = false
+	end
+end)
+
+notify("VZ Extras v2 loaded")
